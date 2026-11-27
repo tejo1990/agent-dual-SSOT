@@ -5,7 +5,9 @@ from __future__ import annotations
 import datetime
 import json
 import math
+import os
 import sqlite3
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
@@ -410,6 +412,12 @@ def compile_personal_pack(personal_conn: sqlite3.Connection) -> Dict[str, Any]:
     }
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
 def write_compiled_domain_files(
     ssot_dir: Path,
     active_md: str,
@@ -419,8 +427,8 @@ def write_compiled_domain_files(
     ssot_dir.mkdir(parents=True, exist_ok=True)
     active_path = ssot_dir / "ACTIVE_CONTEXT.md"
     cold_path = ssot_dir / "COLD_LEDGER.md"
-    active_path.write_text(active_md, encoding="utf-8")
-    cold_path.write_text(cold_md, encoding="utf-8")
+    _atomic_write_text(active_path, active_md)
+    _atomic_write_text(cold_path, cold_md)
     return {
         "active_context_path": str(active_path),
         "cold_ledger_path": str(cold_path),
