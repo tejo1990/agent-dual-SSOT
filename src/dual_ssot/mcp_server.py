@@ -19,11 +19,17 @@ def create_mcp_server(
     workspace_path: Optional[str | Path] = None,
     personal_dir: Optional[str | Path] = None,
     project_id: Optional[str] = None,
+    require_explicit_proof: Optional[bool] = None,
 ) -> tuple[_MCPServerClass, DualSSOTEngine]:
     """
     Creates the MCP Server instance bound to a default `DualSSOTEngine` with dynamic
     multi-workspace session routing. Keeps tool descriptions ultra-compact (<500 tokens total).
     """
+    strict_poe = (
+        require_explicit_proof
+        if require_explicit_proof is not None
+        else os.environ.get("DUAL_SSOT_STRICT_POE", "").strip().lower() in ("1", "true", "yes")
+    )
     default_ws = Path(
         workspace_path or os.environ.get("DUAL_SSOT_WORKSPACE", os.getcwd())
     ).resolve()
@@ -31,6 +37,7 @@ def create_mcp_server(
         workspace_path=default_ws,
         personal_dir=personal_dir,
         project_id=project_id,
+        require_explicit_proof=strict_poe,
     )
     engines_by_ws: Dict[Path, DualSSOTEngine] = {default_ws: default_engine}
     session_to_ws: Dict[str, Path] = {}
@@ -47,6 +54,7 @@ def create_mcp_server(
                     workspace_path=target_ws,
                     personal_dir=personal_dir,
                     project_id=project_id if target_ws == default_ws else None,
+                    require_explicit_proof=strict_poe,
                 )
             state["active_ws"] = target_ws
             if session_id:

@@ -62,6 +62,7 @@ class DualSSOTEngine:
         min_habit_projects: int = 2,
         max_auto_keys: int = MAX_AUTO_REGISTERED_KEYS,
         verify_physical_files: bool = False,
+        require_explicit_proof: bool = True,
     ) -> None:
         self.workspace_path = Path(workspace_path).resolve()
         self.ssot_dir = self.workspace_path / ".ssot"
@@ -82,9 +83,11 @@ class DualSSOTEngine:
         self.min_habit_projects = min_habit_projects
         self.max_auto_keys = max_auto_keys
         self.verify_physical_files = verify_physical_files
+        self.require_explicit_proof = require_explicit_proof
 
         initialize_domain_db(self.domain_db_path, self.project_id, _utc_now())
         initialize_personal_db(self.personal_db_path)
+        self.reconcile_cross_db_orphans()
         self._compile_domain_artifacts()
 
     # ========================================================================
@@ -96,6 +99,32 @@ class DualSSOTEngine:
 
     def _personal_conn(self) -> sqlite3.Connection:
         return connect_sqlite(self.personal_db_path)
+
+    def _attached_conn(self) -> sqlite3.Connection:
+        """Opens domain_ssot.db with personal_ssot.db ATTACHed as `personal` for single-tx commits."""
+        conn = connect_sqlite(self.domain_db_path)
+        conn.execute("ATTACH DATABASE ? AS personal;", (str(self.personal_db_path),))
+        conn.execute("PRAGMA personal.synchronous=NORMAL;")
+        return conn
+
+    def reconcile_cross_db_orphans(self) -> int:
+        """Defense-in-depth WAL recovery: prunes orphan personal STAR+L rows for this project."""
+        conn = self._attached_conn()
+        try:
+            with atomic_tx(conn):
+                cur = conn.execute(
+                    """
+                    DELETE FROM personal.starl_achievements
+                    WHERE project_id = ?
+                      AND tx_id NOT IN (
+                          SELECT tx_id FROM main.transaction_log WHERE rolled_back = 0
+                      )
+                    """,
+                    (self.project_id,),
+                )
+                return int(cur.rowcount or 0)
+        finally:
+            conn.close()
 
     def _next_step_order(self, conn: sqlite3.Connection) -> int:
         row = conn.execute("SELECT value FROM ssot_meta WHERE key = 'step_clock'").fetchone()
@@ -140,9 +169,17 @@ class DualSSOTEngine:
             "conflicts": conflicts,
         }
 
-    def _capture_personal_snapshot(self, pconn: sqlite3.Connection) -> Dict[str, Any]:
-        starl = [dict(r) for r in pconn.execute("SELECT * FROM starl_achievements").fetchall()]
-        habits = [dict(r) for r in pconn.execute("SELECT * FROM coding_habits").fetchall()]
+    def _capture_personal_snapshot(
+        self, conn: sqlite3.Connection, schema_prefix: str = "personal."
+    ) -> Dict[str, Any]:
+        starl = [
+            dict(r)
+            for r in conn.execute(f"SELECT * FROM {schema_prefix}starl_achievements").fetchall()
+        ]
+        habits = [
+            dict(r)
+            for r in conn.execute(f"SELECT * FROM {schema_prefix}coding_habits").fetchall()
+        ]
         return {
             "starl_achievements": starl,
             "coding_habits": habits,
@@ -585,8 +622,7 @@ class DualSSOTEngine:
         )
         now = _utc_now()
 
-        conn = self._domain_conn()
-        pconn = self._personal_conn()
+        conn = self._attached_conn()
         try:
             active_md = ""
             cold_md = ""
@@ -619,10 +655,18 @@ class DualSSOTEngine:
                 # ----------------------------------------------------------------
                 rejection_reasons: List[str] = []
                 for row in staged_rows:
-                    row_proof = override_proof
+                    row_proof = override_proof.model_copy() if override_proof is not None else None
                     if row_proof is None and row["proof_json"]:
                         row_proof = ProofOfExecution.model_validate_json(row["proof_json"])
+                    if row_proof is None and row["starl_json"]:
+                        row_proof = STARLPayload.model_validate_json(row["starl_json"]).proof
                     if row_proof is None:
+                        if self.require_explicit_proof and row["scope_target"] in ("domain", "dual"):
+                            rejection_reasons.append(
+                                f"Domain rule '{row['topic_key']}' rejected: explicit ProofOfExecution "
+                                f"required (proof=None bypass disabled under require_explicit_proof=True)."
+                            )
+                            continue
                         row_proof = ProofOfExecution(
                             file_exists=True, git_diff_changed_lines=1, test_exit_code=0
                         )
@@ -842,7 +886,7 @@ class DualSSOTEngine:
                     )
 
                 # ----------------------------------------------------------------
-                # Step 3: Atomic Commit to Domain SSOT & Global Personal SSOT
+                # Step 3: Single-Transaction Cross-DB Commit (SQLite ATTACH `personal`)
                 # ----------------------------------------------------------------
                 tx_id = f"tx_{uuid.uuid4().hex[:12]}"
                 domain_upserted = 0
@@ -851,259 +895,258 @@ class DualSSOTEngine:
                 personal_staged = 0
                 newly_broadcast_keys: List[str] = []
 
-                with atomic_tx(pconn):
-                    domain_snap = self._capture_domain_snapshot(conn)
-                    personal_snap = self._capture_personal_snapshot(pconn)
+                domain_snap = self._capture_domain_snapshot(conn)
+                personal_snap = self._capture_personal_snapshot(conn)
 
-                    conn.execute(
-                        """
-                        INSERT INTO transaction_log (
-                            tx_id, session_id, operation, domain_snapshot_json,
-                            personal_snapshot_json, created_at, rolled_back
-                        ) VALUES (?, ?, 'promote_session', ?, ?, ?, 0)
-                        """,
-                        (
-                            tx_id,
-                            session_id,
-                            json.dumps(domain_snap, ensure_ascii=False),
-                            json.dumps(personal_snap, ensure_ascii=False),
-                            now,
-                        ),
-                    )
+                conn.execute(
+                    """
+                    INSERT INTO transaction_log (
+                        tx_id, session_id, operation, domain_snapshot_json,
+                        personal_snapshot_json, created_at, rolled_back
+                    ) VALUES (?, ?, 'promote_session', ?, ?, ?, 0)
+                    """,
+                    (
+                        tx_id,
+                        session_id,
+                        json.dumps(domain_snap, ensure_ascii=False),
+                        json.dumps(personal_snap, ensure_ascii=False),
+                        now,
+                    ),
+                )
 
-                    for row in staged_rows:
-                        t_key = row["topic_key"]
-                        scope_target = row["scope_target"]
+                for row in staged_rows:
+                    t_key = row["topic_key"]
+                    scope_target = row["scope_target"]
 
-                        k_row = conn.execute(
-                            "SELECT origin, created_by_session FROM canonical_keys WHERE topic_key = ?",
-                            (t_key,),
+                    k_row = conn.execute(
+                        "SELECT origin, created_by_session FROM canonical_keys WHERE topic_key = ?",
+                        (t_key,),
+                    ).fetchone()
+                    if (
+                        k_row
+                        and k_row["origin"] == "auto_broadcast"
+                        and k_row["created_by_session"] == session_id
+                    ):
+                        newly_broadcast_keys.append(t_key)
+
+                    # 3A. Domain SSOT Upsert + ADR History
+                    if scope_target in ("domain", "dual"):
+                        step_ord = self._next_step_order(conn)
+                        existing = conn.execute(
+                            "SELECT * FROM base_decisions WHERE topic_key = ?", (t_key,)
                         ).fetchone()
-                        if (
-                            k_row
-                            and k_row["origin"] == "auto_broadcast"
-                            and k_row["created_by_session"] == session_id
-                        ):
-                            newly_broadcast_keys.append(t_key)
-
-                        # 3A. Domain SSOT Upsert + ADR History
-                        if scope_target in ("domain", "dual"):
-                            step_ord = self._next_step_order(conn)
-                            existing = conn.execute(
-                                "SELECT * FROM base_decisions WHERE topic_key = ?", (t_key,)
-                            ).fetchone()
-                            if existing:
-                                new_ver = int(existing["version"]) + 1
-                                if existing["decision_value"] != row["decision_value"]:
-                                    conn.execute(
-                                        """
-                                        INSERT INTO cold_history (
-                                            topic_key, old_value, new_value, rationale,
-                                            evidence_json, superseded_by_session, reason,
-                                            step_order, created_at
-                                        ) VALUES (?, ?, ?, ?, ?, ?, 'Upsert supersede', ?, ?)
-                                        """,
-                                        (
-                                            t_key,
-                                            existing["decision_value"],
-                                            row["decision_value"],
-                                            row["rationale"],
-                                            row["evidence_json"],
-                                            session_id,
-                                            step_ord,
-                                            now,
-                                        ),
-                                    )
+                        if existing:
+                            new_ver = int(existing["version"]) + 1
+                            if existing["decision_value"] != row["decision_value"]:
                                 conn.execute(
                                     """
-                                    UPDATE base_decisions SET
-                                        decision_value = ?,
-                                        rationale = ?,
-                                        evidence_json = ?,
-                                        leaf_files_json = ?,
-                                        pinned = ?,
-                                        tier = 'L1_HOT',
-                                        version = ?,
-                                        step_order = ?,
-                                        updated_by_session = ?,
-                                        updated_at = ?
-                                    WHERE topic_key = ?
-                                    """,
-                                    (
-                                        row["decision_value"],
-                                        row["rationale"],
-                                        row["evidence_json"],
-                                        row["leaf_files_json"],
-                                        row["pinned"],
-                                        new_ver,
-                                        step_ord,
-                                        session_id,
-                                        now,
-                                        t_key,
-                                    ),
-                                )
-                            else:
-                                conn.execute(
-                                    """
-                                    INSERT INTO base_decisions (
-                                        topic_key, decision_value, rationale, evidence_json,
-                                        leaf_files_json, pinned, tier, version, step_order,
-                                        updated_by_session, updated_at
-                                    ) VALUES (?, ?, ?, ?, ?, ?, 'L1_HOT', 1, ?, ?, ?)
+                                    INSERT INTO cold_history (
+                                        topic_key, old_value, new_value, rationale,
+                                        evidence_json, superseded_by_session, reason,
+                                        step_order, created_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, 'Upsert supersede', ?, ?)
                                     """,
                                     (
                                         t_key,
+                                        existing["decision_value"],
                                         row["decision_value"],
                                         row["rationale"],
                                         row["evidence_json"],
-                                        row["leaf_files_json"],
-                                        row["pinned"],
-                                        step_ord,
                                         session_id,
+                                        step_ord,
                                         now,
                                     ),
                                 )
-                            domain_upserted += 1
-
-                        # 3B. Personal SSOT: STAR+L Achievement (Immediate N=1 with PoE)
-                        if scope_target in ("personal_starl", "dual") and row["starl_json"]:
-                            starl = STARLPayload.model_validate_json(row["starl_json"])
-                            pconn.execute(
+                            conn.execute(
                                 """
-                                INSERT INTO starl_achievements (
-                                    project_id, session_id, title, situation, task,
-                                    action, result_metric, lesson, evidence_json,
-                                    proof_json, tags_json, tx_id, created_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                UPDATE base_decisions SET
+                                    decision_value = ?,
+                                    rationale = ?,
+                                    evidence_json = ?,
+                                    leaf_files_json = ?,
+                                    pinned = ?,
+                                    tier = 'L1_HOT',
+                                    version = ?,
+                                    step_order = ?,
+                                    updated_by_session = ?,
+                                    updated_at = ?
+                                WHERE topic_key = ?
                                 """,
                                 (
-                                    self.project_id,
+                                    row["decision_value"],
+                                    row["rationale"],
+                                    row["evidence_json"],
+                                    row["leaf_files_json"],
+                                    row["pinned"],
+                                    new_ver,
+                                    step_ord,
                                     session_id,
-                                    starl.title,
-                                    starl.situation,
-                                    starl.task,
-                                    starl.action,
-                                    starl.result_metric,
-                                    starl.lesson,
-                                    json.dumps(starl.evidence_ids, ensure_ascii=False),
-                                    starl.proof.model_dump_json(),
-                                    json.dumps(starl.tags, ensure_ascii=False),
+                                    now,
+                                    t_key,
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT INTO base_decisions (
+                                    topic_key, decision_value, rationale, evidence_json,
+                                    leaf_files_json, pinned, tier, version, step_order,
+                                    updated_by_session, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, 'L1_HOT', 1, ?, ?, ?)
+                                """,
+                                (
+                                    t_key,
+                                    row["decision_value"],
+                                    row["rationale"],
+                                    row["evidence_json"],
+                                    row["leaf_files_json"],
+                                    row["pinned"],
+                                    step_ord,
+                                    session_id,
+                                    now,
+                                ),
+                            )
+                        domain_upserted += 1
+
+                    # 3B. Personal SSOT: STAR+L Achievement (Immediate N=1 with PoE, single ATTACH tx)
+                    if scope_target in ("personal_starl", "dual") and row["starl_json"]:
+                        starl = STARLPayload.model_validate_json(row["starl_json"])
+                        conn.execute(
+                            """
+                            INSERT INTO personal.starl_achievements (
+                                project_id, session_id, title, situation, task,
+                                action, result_metric, lesson, evidence_json,
+                                proof_json, tags_json, tx_id, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                self.project_id,
+                                session_id,
+                                starl.title,
+                                starl.situation,
+                                starl.task,
+                                starl.action,
+                                starl.result_metric,
+                                starl.lesson,
+                                json.dumps(starl.evidence_ids, ensure_ascii=False),
+                                starl.proof.model_dump_json(),
+                                json.dumps(starl.tags, ensure_ascii=False),
+                                tx_id,
+                                now,
+                            ),
+                        )
+                        personal_promoted += 1
+
+                    # 3C. Personal SSOT: Meta-Preference / Coding Habit (K >= min_habit_projects Gate)
+                    if scope_target in ("personal_habit", "dual") and row["habit_json"]:
+                        habit = MetaPreferencePayload.model_validate_json(row["habit_json"])
+                        existing_h = conn.execute(
+                            "SELECT * FROM personal.coding_habits WHERE habit_key = ?",
+                            (habit.habit_key,),
+                        ).fetchone()
+                        if existing_h:
+                            projs = set(json.loads(existing_h["projects_json"]))
+                            projs.add(self.project_id)
+                            evs = list(
+                                dict.fromkeys(
+                                    json.loads(existing_h["evidence_json"]) + habit.evidence_ids
+                                )
+                            )
+                            req_k = int(existing_h["min_projects_required"])
+                            new_status = "ACTIVE" if len(projs) >= req_k else "CANDIDATE"
+                            was_candidate = existing_h["status"] == "CANDIDATE"
+                            conn.execute(
+                                """
+                                UPDATE personal.coding_habits SET
+                                    rule_statement = ?,
+                                    rationale = ?,
+                                    projects_json = ?,
+                                    evidence_json = ?,
+                                    status = ?,
+                                    tx_id = ?,
+                                    updated_at = ?
+                                WHERE habit_key = ?
+                                """,
+                                (
+                                    habit.rule_statement,
+                                    habit.rationale,
+                                    json.dumps(sorted(projs), ensure_ascii=False),
+                                    json.dumps(evs, ensure_ascii=False),
+                                    new_status,
+                                    tx_id,
+                                    now,
+                                    habit.habit_key,
+                                ),
+                            )
+                            if new_status == "ACTIVE" and was_candidate:
+                                personal_promoted += 1
+                            elif new_status == "CANDIDATE":
+                                personal_staged += 1
+                        else:
+                            projs_list = [self.project_id]
+                            new_status = (
+                                "ACTIVE" if len(projs_list) >= self.min_habit_projects else "CANDIDATE"
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO personal.coding_habits (
+                                    habit_key, rule_statement, rationale, projects_json,
+                                    evidence_json, status, min_projects_required, tx_id, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    habit.habit_key,
+                                    habit.rule_statement,
+                                    habit.rationale,
+                                    json.dumps(projs_list, ensure_ascii=False),
+                                    json.dumps(habit.evidence_ids, ensure_ascii=False),
+                                    new_status,
+                                    self.min_habit_projects,
                                     tx_id,
                                     now,
                                 ),
                             )
-                            personal_promoted += 1
-
-                        # 3C. Personal SSOT: Meta-Preference / Coding Habit (K >= min_habit_projects Gate)
-                        if scope_target in ("personal_habit", "dual") and row["habit_json"]:
-                            habit = MetaPreferencePayload.model_validate_json(row["habit_json"])
-                            existing_h = pconn.execute(
-                                "SELECT * FROM coding_habits WHERE habit_key = ?",
-                                (habit.habit_key,),
-                            ).fetchone()
-                            if existing_h:
-                                projs = set(json.loads(existing_h["projects_json"]))
-                                projs.add(self.project_id)
-                                evs = list(
-                                    dict.fromkeys(
-                                        json.loads(existing_h["evidence_json"]) + habit.evidence_ids
-                                    )
-                                )
-                                req_k = int(existing_h["min_projects_required"])
-                                new_status = "ACTIVE" if len(projs) >= req_k else "CANDIDATE"
-                                was_candidate = existing_h["status"] == "CANDIDATE"
-                                pconn.execute(
-                                    """
-                                    UPDATE coding_habits SET
-                                        rule_statement = ?,
-                                        rationale = ?,
-                                        projects_json = ?,
-                                        evidence_json = ?,
-                                        status = ?,
-                                        tx_id = ?,
-                                        updated_at = ?
-                                    WHERE habit_key = ?
-                                    """,
-                                    (
-                                        habit.rule_statement,
-                                        habit.rationale,
-                                        json.dumps(sorted(projs), ensure_ascii=False),
-                                        json.dumps(evs, ensure_ascii=False),
-                                        new_status,
-                                        tx_id,
-                                        now,
-                                        habit.habit_key,
-                                    ),
-                                )
-                                if new_status == "ACTIVE" and was_candidate:
-                                    personal_promoted += 1
-                                elif new_status == "CANDIDATE":
-                                    personal_staged += 1
+                            if new_status == "ACTIVE":
+                                personal_promoted += 1
                             else:
-                                projs_list = [self.project_id]
-                                new_status = (
-                                    "ACTIVE" if len(projs_list) >= self.min_habit_projects else "CANDIDATE"
-                                )
-                                pconn.execute(
-                                    """
-                                    INSERT INTO coding_habits (
-                                        habit_key, rule_statement, rationale, projects_json,
-                                        evidence_json, status, min_projects_required, tx_id, updated_at
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    """,
-                                    (
-                                        habit.habit_key,
-                                        habit.rule_statement,
-                                        habit.rationale,
-                                        json.dumps(projs_list, ensure_ascii=False),
-                                        json.dumps(habit.evidence_ids, ensure_ascii=False),
-                                        new_status,
-                                        self.min_habit_projects,
-                                        tx_id,
-                                        now,
-                                    ),
-                                )
-                                if new_status == "ACTIVE":
-                                    personal_promoted += 1
-                                else:
-                                    personal_staged += 1
+                                personal_staged += 1
 
-                        conn.execute(
-                            "UPDATE staged_decisions SET status = 'PROMOTED', updated_at = ? WHERE id = ?",
-                            (now, row["id"]),
-                        )
-
-                    # Flush staged negative knowledge
-                    for nrow in staged_neg_rows:
-                        conn.execute(
-                            """
-                            INSERT INTO negative_knowledge (
-                                topic_key, rejected_hypothesis, chosen_alternative,
-                                rejection_reason, evidence_json, origin_session_id, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                nrow["topic_key"],
-                                nrow["rejected_hypothesis"],
-                                nrow["chosen_alternative"],
-                                nrow["rejection_reason"],
-                                nrow["evidence_json"],
-                                session_id,
-                                now,
-                            ),
-                        )
-                        conn.execute(
-                            "UPDATE staged_negatives SET status = 'PROMOTED' WHERE id = ?",
-                            (nrow["id"],),
-                        )
-                        neg_added += 1
-
-                    new_rev = self._bump_base_revision(conn)
                     conn.execute(
-                        "UPDATE sessions SET status = 'PROMOTED', updated_at = ? WHERE session_id = ?",
-                        (now, session_id),
+                        "UPDATE staged_decisions SET status = 'PROMOTED', updated_at = ? WHERE id = ?",
+                        (now, row["id"]),
                     )
-                    active_md, cold_md, demoted_count = self._render_domain_artifacts_in_tx(conn)
+
+                # Flush staged negative knowledge
+                for nrow in staged_neg_rows:
+                    conn.execute(
+                        """
+                        INSERT INTO negative_knowledge (
+                            topic_key, rejected_hypothesis, chosen_alternative,
+                            rejection_reason, evidence_json, origin_session_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            nrow["topic_key"],
+                            nrow["rejected_hypothesis"],
+                            nrow["chosen_alternative"],
+                            nrow["rejection_reason"],
+                            nrow["evidence_json"],
+                            session_id,
+                            now,
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE staged_negatives SET status = 'PROMOTED' WHERE id = ?",
+                        (nrow["id"],),
+                    )
+                    neg_added += 1
+
+                new_rev = self._bump_base_revision(conn)
+                conn.execute(
+                    "UPDATE sessions SET status = 'PROMOTED', updated_at = ? WHERE session_id = ?",
+                    (now, session_id),
+                )
+                active_md, cold_md, demoted_count = self._render_domain_artifacts_in_tx(conn)
 
             self._flush_domain_artifacts(active_md, cold_md)
             receipt = self._build_receipt(
@@ -1131,7 +1174,6 @@ class DualSSOTEngine:
             )
         finally:
             conn.close()
-            pconn.close()
 
     # ========================================================================
     # 5. resolve_conflict (Tier 3 Explicit Conflict Resolution: Options 1, 2, 3)
@@ -1157,8 +1199,7 @@ class DualSSOTEngine:
         now = _utc_now()
         tx_id = f"tx_{uuid.uuid4().hex[:12]}"
 
-        conn = self._domain_conn()
-        pconn = self._personal_conn()
+        conn = self._attached_conn()
         try:
             domain_upserted = 0
             neg_added = 0
@@ -1182,210 +1223,209 @@ class DualSSOTEngine:
                     (session_id, t_key),
                 ).fetchone()
 
-                with atomic_tx(pconn):
-                    domain_snap = self._capture_domain_snapshot(conn)
-                    personal_snap = self._capture_personal_snapshot(pconn)
+                domain_snap = self._capture_domain_snapshot(conn)
+                personal_snap = self._capture_personal_snapshot(conn)
+                conn.execute(
+                    """
+                    INSERT INTO transaction_log (
+                        tx_id, session_id, operation, domain_snapshot_json,
+                        personal_snapshot_json, created_at, rolled_back
+                    ) VALUES (?, ?, 'resolve_conflict', ?, ?, ?, 0)
+                    """,
+                    (
+                        tx_id,
+                        session_id,
+                        json.dumps(domain_snap, ensure_ascii=False),
+                        json.dumps(personal_snap, ensure_ascii=False),
+                        now,
+                    ),
+                )
+
+                if action == ConflictResolutionAction.PIVOT_TO_NEW:
+                    step_ord = self._next_step_order(conn)
+                    competing_staged = conn.execute(
+                        "SELECT * FROM staged_decisions WHERE session_id = ? AND topic_key = ?",
+                        (existing_sess, existing_t_key),
+                    ).fetchone()
+                    base_existing = conn.execute(
+                        "SELECT * FROM base_decisions WHERE topic_key = ?", (existing_t_key,)
+                    ).fetchone()
+
+                    old_ev_json = (
+                        competing_staged["evidence_json"]
+                        if competing_staged
+                        else (
+                            base_existing["evidence_json"]
+                            if base_existing
+                            else (staged_row["evidence_json"] if staged_row else '["adr:conflict_pivot"]')
+                        )
+                    )
+                    reason_text = (
+                        rejection_reason
+                        or (staged_row["rationale"] if staged_row else "Pivoted to new architecture")
+                    )
+
                     conn.execute(
                         """
-                        INSERT INTO transaction_log (
-                            tx_id, session_id, operation, domain_snapshot_json,
-                            personal_snapshot_json, created_at, rolled_back
-                        ) VALUES (?, ?, 'resolve_conflict', ?, ?, ?, 0)
+                        INSERT INTO cold_history (
+                            topic_key, old_value, new_value, rationale,
+                            evidence_json, superseded_by_session, reason,
+                            step_order, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            tx_id,
+                            existing_t_key,
+                            existing_val,
+                            conf_row["incoming_value"],
+                            reason_text,
+                            old_ev_json,
                             session_id,
-                            json.dumps(domain_snap, ensure_ascii=False),
-                            json.dumps(personal_snap, ensure_ascii=False),
+                            f"Conflict Pivot ({conflict_id}) over {existing_sess}",
+                            step_ord,
                             now,
                         ),
                     )
+                    conn.execute(
+                        """
+                        INSERT INTO negative_knowledge (
+                            topic_key, rejected_hypothesis, chosen_alternative,
+                            rejection_reason, evidence_json, origin_session_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            existing_t_key,
+                            existing_val,
+                            conf_row["incoming_value"],
+                            reason_text,
+                            old_ev_json,
+                            existing_sess,
+                            now,
+                        ),
+                    )
+                    neg_added += 1
 
-                    if action == ConflictResolutionAction.PIVOT_TO_NEW:
-                        step_ord = self._next_step_order(conn)
-                        competing_staged = conn.execute(
-                            "SELECT * FROM staged_decisions WHERE session_id = ? AND topic_key = ?",
-                            (existing_sess, existing_t_key),
+                    if competing_staged:
+                        conn.execute(
+                            "UPDATE staged_decisions SET status = 'ARCHIVED_NEGATIVE', updated_at = ? WHERE id = ?",
+                            (now, competing_staged["id"]),
+                        )
+                        conn.execute(
+                            "UPDATE sessions SET status = 'NEGATIVE_ARCHIVED', updated_at = ? WHERE session_id = ?",
+                            (now, existing_sess),
+                        )
+
+                    if existing_t_key != t_key and base_existing:
+                        conn.execute(
+                            "UPDATE base_decisions SET tier = 'L2_COLD' WHERE topic_key = ?",
+                            (existing_t_key,),
+                        )
+
+                    if staged_row:
+                        cur_base = conn.execute(
+                            "SELECT * FROM base_decisions WHERE topic_key = ?", (t_key,)
                         ).fetchone()
-                        base_existing = conn.execute(
-                            "SELECT * FROM base_decisions WHERE topic_key = ?", (existing_t_key,)
-                        ).fetchone()
-
-                        old_ev_json = (
-                            competing_staged["evidence_json"]
-                            if competing_staged
-                            else (
-                                base_existing["evidence_json"]
-                                if base_existing
-                                else (staged_row["evidence_json"] if staged_row else '["adr:conflict_pivot"]')
-                            )
-                        )
-                        reason_text = (
-                            rejection_reason
-                            or (staged_row["rationale"] if staged_row else "Pivoted to new architecture")
-                        )
-
+                        new_ver = (int(cur_base["version"]) + 1) if cur_base else 1
                         conn.execute(
                             """
-                            INSERT INTO cold_history (
-                                topic_key, old_value, new_value, rationale,
-                                evidence_json, superseded_by_session, reason,
-                                step_order, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                existing_t_key,
-                                existing_val,
-                                conf_row["incoming_value"],
-                                reason_text,
-                                old_ev_json,
-                                session_id,
-                                f"Conflict Pivot ({conflict_id}) over {existing_sess}",
-                                step_ord,
-                                now,
-                            ),
-                        )
-                        conn.execute(
-                            """
-                            INSERT INTO negative_knowledge (
-                                topic_key, rejected_hypothesis, chosen_alternative,
-                                rejection_reason, evidence_json, origin_session_id, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                existing_t_key,
-                                existing_val,
-                                conf_row["incoming_value"],
-                                reason_text,
-                                old_ev_json,
-                                existing_sess,
-                                now,
-                            ),
-                        )
-                        neg_added += 1
-
-                        if competing_staged:
-                            conn.execute(
-                                "UPDATE staged_decisions SET status = 'ARCHIVED_NEGATIVE', updated_at = ? WHERE id = ?",
-                                (now, competing_staged["id"]),
-                            )
-                            conn.execute(
-                                "UPDATE sessions SET status = 'NEGATIVE_ARCHIVED', updated_at = ? WHERE session_id = ?",
-                                (now, existing_sess),
-                            )
-
-                        if existing_t_key != t_key and base_existing:
-                            conn.execute(
-                                "UPDATE base_decisions SET tier = 'L2_COLD' WHERE topic_key = ?",
-                                (existing_t_key,),
-                            )
-
-                        if staged_row:
-                            cur_base = conn.execute(
-                                "SELECT * FROM base_decisions WHERE topic_key = ?", (t_key,)
-                            ).fetchone()
-                            new_ver = (int(cur_base["version"]) + 1) if cur_base else 1
-                            conn.execute(
-                                """
-                                INSERT INTO base_decisions (
-                                    topic_key, decision_value, rationale, evidence_json,
-                                    leaf_files_json, pinned, tier, version, step_order,
-                                    updated_by_session, updated_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, 'L1_HOT', ?, ?, ?, ?)
-                                ON CONFLICT(topic_key) DO UPDATE SET
-                                    decision_value = excluded.decision_value,
-                                    rationale = excluded.rationale,
-                                    evidence_json = excluded.evidence_json,
-                                    leaf_files_json = excluded.leaf_files_json,
-                                    pinned = excluded.pinned,
-                                    tier = 'L1_HOT',
-                                    version = excluded.version,
-                                    step_order = excluded.step_order,
-                                    updated_by_session = excluded.updated_by_session,
-                                    updated_at = excluded.updated_at
-                                """,
-                                (
-                                    t_key,
-                                    staged_row["decision_value"],
-                                    staged_row["rationale"],
-                                    staged_row["evidence_json"],
-                                    staged_row["leaf_files_json"],
-                                    staged_row["pinned"],
-                                    new_ver,
-                                    step_ord,
-                                    session_id,
-                                    now,
-                                ),
-                            )
-                            conn.execute(
-                                "UPDATE staged_decisions SET status = 'PROMOTED', updated_at = ? WHERE id = ?",
-                                (now, staged_row["id"]),
-                            )
-                            domain_upserted += 1
-
-                        conn.execute(
-                            "UPDATE sessions SET status = 'PROMOTED', updated_at = ? WHERE session_id = ?",
-                            (now, session_id),
-                        )
-                        res_status = "RESOLVED_PIVOT"
-
-                    elif action == ConflictResolutionAction.KEEP_AS_BRAINSTORM:
-                        if staged_row:
-                            conn.execute(
-                                "UPDATE staged_decisions SET status = 'ARCHIVED_BRAINSTORM', updated_at = ? WHERE id = ?",
-                                (now, staged_row["id"]),
-                            )
-                        conn.execute(
-                            "UPDATE sessions SET status = 'BRAINSTORM_ARCHIVED', updated_at = ? WHERE session_id = ?",
-                            (now, session_id),
-                        )
-                        res_status = "RESOLVED_BRAINSTORM"
-
-                    else:  # ConflictResolutionAction.ARCHIVE_AS_NEGATIVE_KNOWLEDGE
-                        ev_json = (
-                            staged_row["evidence_json"]
-                            if staged_row
-                            else '["adr:rejected_in_conflict"]'
-                        )
-                        reason_text = (
-                            rejection_reason
-                            or f"Rejected in favor of '{existing_val}' ({existing_sess})"
-                        )
-                        conn.execute(
-                            """
-                            INSERT INTO negative_knowledge (
-                                topic_key, rejected_hypothesis, chosen_alternative,
-                                rejection_reason, evidence_json, origin_session_id, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            INSERT INTO base_decisions (
+                                topic_key, decision_value, rationale, evidence_json,
+                                leaf_files_json, pinned, tier, version, step_order,
+                                updated_by_session, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'L1_HOT', ?, ?, ?, ?)
+                            ON CONFLICT(topic_key) DO UPDATE SET
+                                decision_value = excluded.decision_value,
+                                rationale = excluded.rationale,
+                                evidence_json = excluded.evidence_json,
+                                leaf_files_json = excluded.leaf_files_json,
+                                pinned = excluded.pinned,
+                                tier = 'L1_HOT',
+                                version = excluded.version,
+                                step_order = excluded.step_order,
+                                updated_by_session = excluded.updated_by_session,
+                                updated_at = excluded.updated_at
                             """,
                             (
                                 t_key,
-                                conf_row["incoming_value"],
-                                existing_val,
-                                reason_text,
-                                ev_json,
+                                staged_row["decision_value"],
+                                staged_row["rationale"],
+                                staged_row["evidence_json"],
+                                staged_row["leaf_files_json"],
+                                staged_row["pinned"],
+                                new_ver,
+                                step_ord,
                                 session_id,
                                 now,
                             ),
                         )
-                        neg_added += 1
-                        if staged_row:
-                            conn.execute(
-                                "UPDATE staged_decisions SET status = 'ARCHIVED_NEGATIVE', updated_at = ? WHERE id = ?",
-                                (now, staged_row["id"]),
-                            )
                         conn.execute(
-                            "UPDATE sessions SET status = 'NEGATIVE_ARCHIVED', updated_at = ? WHERE session_id = ?",
-                            (now, session_id),
+                            "UPDATE staged_decisions SET status = 'PROMOTED', updated_at = ? WHERE id = ?",
+                            (now, staged_row["id"]),
                         )
-                        res_status = "RESOLVED_NEGATIVE_KNOWLEDGE"
+                        domain_upserted += 1
 
                     conn.execute(
-                        "UPDATE conflicts SET status = 'RESOLVED', resolution_action = ? WHERE conflict_id = ?",
-                        (action.value, conflict_id),
+                        "UPDATE sessions SET status = 'PROMOTED', updated_at = ? WHERE session_id = ?",
+                        (now, session_id),
                     )
-                    new_rev = self._bump_base_revision(conn)
-                    active_md, cold_md, demoted_count = self._render_domain_artifacts_in_tx(conn)
+                    res_status = "RESOLVED_PIVOT"
+
+                elif action == ConflictResolutionAction.KEEP_AS_BRAINSTORM:
+                    if staged_row:
+                        conn.execute(
+                            "UPDATE staged_decisions SET status = 'ARCHIVED_BRAINSTORM', updated_at = ? WHERE id = ?",
+                            (now, staged_row["id"]),
+                        )
+                    conn.execute(
+                        "UPDATE sessions SET status = 'BRAINSTORM_ARCHIVED', updated_at = ? WHERE session_id = ?",
+                        (now, session_id),
+                    )
+                    res_status = "RESOLVED_BRAINSTORM"
+
+                else:  # ConflictResolutionAction.ARCHIVE_AS_NEGATIVE_KNOWLEDGE
+                    ev_json = (
+                        staged_row["evidence_json"]
+                        if staged_row
+                        else '["adr:rejected_in_conflict"]'
+                    )
+                    reason_text = (
+                        rejection_reason
+                        or f"Rejected in favor of '{existing_val}' ({existing_sess})"
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO negative_knowledge (
+                            topic_key, rejected_hypothesis, chosen_alternative,
+                            rejection_reason, evidence_json, origin_session_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            t_key,
+                            conf_row["incoming_value"],
+                            existing_val,
+                            reason_text,
+                            ev_json,
+                            session_id,
+                            now,
+                        ),
+                    )
+                    neg_added += 1
+                    if staged_row:
+                        conn.execute(
+                            "UPDATE staged_decisions SET status = 'ARCHIVED_NEGATIVE', updated_at = ? WHERE id = ?",
+                            (now, staged_row["id"]),
+                        )
+                    conn.execute(
+                        "UPDATE sessions SET status = 'NEGATIVE_ARCHIVED', updated_at = ? WHERE session_id = ?",
+                        (now, session_id),
+                    )
+                    res_status = "RESOLVED_NEGATIVE_KNOWLEDGE"
+
+                conn.execute(
+                    "UPDATE conflicts SET status = 'RESOLVED', resolution_action = ? WHERE conflict_id = ?",
+                    (action.value, conflict_id),
+                )
+                new_rev = self._bump_base_revision(conn)
+                active_md, cold_md, demoted_count = self._render_domain_artifacts_in_tx(conn)
 
             self._flush_domain_artifacts(active_md, cold_md)
             receipt = self._build_receipt(
@@ -1409,7 +1449,6 @@ class DualSSOTEngine:
             )
         finally:
             conn.close()
-            pconn.close()
 
     # ========================================================================
     # 6. query_cold_ledger (On-Demand L2 Cold Rules, ADR History & Negative Knowledge)
@@ -1563,8 +1602,7 @@ class DualSSOTEngine:
         Global Personal SSOT, preserving newer concurrent sessions and advancing `base_revision`
         & `step_clock` monotonically so MVCC stale-revision checks never regress.
         """
-        conn = self._domain_conn()
-        pconn = self._personal_conn()
+        conn = self._attached_conn()
         try:
             with atomic_tx(conn):
                 tx_row = conn.execute(
@@ -1609,46 +1647,45 @@ class DualSSOTEngine:
                     if r["session_id"] not in snap_sess_ids
                 ]
 
-                with atomic_tx(pconn):
-                    for tbl in (
-                        "ssot_meta",
-                        "canonical_keys",
-                        "base_decisions",
-                        "cold_history",
-                        "negative_knowledge",
-                        "sessions",
-                        "staged_decisions",
-                        "staged_negatives",
-                        "conflicts",
-                    ):
-                        self._restore_table(conn, tbl, domain_snap.get(tbl, []))
+                for tbl in (
+                    "ssot_meta",
+                    "canonical_keys",
+                    "base_decisions",
+                    "cold_history",
+                    "negative_knowledge",
+                    "sessions",
+                    "staged_decisions",
+                    "staged_negatives",
+                    "conflicts",
+                ):
+                    self._restore_table(conn, tbl, domain_snap.get(tbl, []))
 
-                    for sess in preserved_sessions:
-                        cols = list(sess.keys())
-                        placeholders = ", ".join(["?"] * len(cols))
-                        conn.execute(
-                            f"INSERT OR IGNORE INTO sessions ({', '.join(cols)}) VALUES ({placeholders})",
-                            tuple(sess[c] for c in cols),
-                        )
-
-                    new_rev = max(pre_rev, restored_snap_rev) + 1
-                    new_clock = max(pre_clock, restored_snap_clock) + 1
+                for sess in preserved_sessions:
+                    cols = list(sess.keys())
+                    placeholders = ", ".join(["?"] * len(cols))
                     conn.execute(
-                        "INSERT OR REPLACE INTO ssot_meta (key, value) VALUES ('base_revision', ?)",
-                        (str(new_rev),),
-                    )
-                    conn.execute(
-                        "INSERT OR REPLACE INTO ssot_meta (key, value) VALUES ('step_clock', ?)",
-                        (str(new_clock),),
+                        f"INSERT OR IGNORE INTO sessions ({', '.join(cols)}) VALUES ({placeholders})",
+                        tuple(sess[c] for c in cols),
                     )
 
-                    for ptbl in ("starl_achievements", "coding_habits"):
-                        self._restore_table(pconn, ptbl, personal_snap.get(ptbl, []))
+                new_rev = max(pre_rev, restored_snap_rev) + 1
+                new_clock = max(pre_clock, restored_snap_clock) + 1
+                conn.execute(
+                    "INSERT OR REPLACE INTO ssot_meta (key, value) VALUES ('base_revision', ?)",
+                    (str(new_rev),),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO ssot_meta (key, value) VALUES ('step_clock', ?)",
+                    (str(new_clock),),
+                )
 
-                    conn.execute(
-                        "UPDATE transaction_log SET rolled_back = 1 WHERE tx_id = ?",
-                        (tx_id,),
-                    )
+                for ptbl in ("starl_achievements", "coding_habits"):
+                    self._restore_table(conn, f"personal.{ptbl}", personal_snap.get(ptbl, []))
+
+                conn.execute(
+                    "UPDATE transaction_log SET rolled_back = 1 WHERE tx_id = ?",
+                    (tx_id,),
+                )
 
                 active_md, cold_md, _ = self._render_domain_artifacts_in_tx(conn)
 
@@ -1663,7 +1700,6 @@ class DualSSOTEngine:
             }
         finally:
             conn.close()
-            pconn.close()
 
     def rollback(self, tx_id: str) -> Dict[str, Any]:
         """Alias for `rollback_transaction(tx_id)`."""
