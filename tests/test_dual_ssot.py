@@ -56,6 +56,8 @@ from dual_ssot import (
 )
 from dual_ssot.models import estimate_token_count
 
+_TEST_POE = ProofOfExecution(file_exists=True, git_diff_changed_lines=5, test_exit_code=0)
+
 
 # ============================================================================
 # Scenario 1: Multi-Session MVCC Isolation & Conflict Defense
@@ -106,7 +108,7 @@ def test_scenario_1_multi_session_conflict_and_negative_knowledge_archival(tmp_p
     assert view_a["base_rules"] == {}  # Base SSOT는 아직 깨끗한 상태
 
     # 4. 세션 B 승격 시도 -> 세션 A와의 상충을 결정론적으로 감지 (CONFLICT_DETECTED)
-    promote_res = engine.promote_session("session_B")
+    promote_res = engine.promote_session("session_B", proof=_TEST_POE)
     assert promote_res.status == "CONFLICT_DETECTED"
     assert len(promote_res.conflicts) == 1
     conflict = promote_res.conflicts[0]
@@ -163,7 +165,7 @@ def test_scenario_1_stale_base_revision_conflict_when_session_a_promotes_first(
         rationale="초기 하드웨어 가속 유지",
         evidence_ids=["commit:111aaaa"],
     )
-    res_a = engine.promote_session("session_A")
+    res_a = engine.promote_session("session_A", proof=_TEST_POE)
     assert res_a.status == "PROMOTED"
 
     engine.stage_decision(
@@ -173,7 +175,7 @@ def test_scenario_1_stale_base_revision_conflict_when_session_a_promotes_first(
         rationale="클라우드 네이티브 배포를 위한 순수 SW 전환",
         evidence_ids=["commit:222bbbb"],
     )
-    res_b = engine.promote_session("session_B")
+    res_b = engine.promote_session("session_B", proof=_TEST_POE)
     assert res_b.status == "CONFLICT_DETECTED"
     assert res_b.conflicts[0].conflict_type == "BASE_REVISION_STALE_CONFLICT"
 
@@ -233,7 +235,7 @@ def test_scenario_1_strategy_3c_dynamic_key_broadcast_and_leaf_scope_conflict(
         evidence_ids=["file:src/notification/ses.py#L1-L30"],
         file_scope=["package.json", "config.py", "src/notification/ses.py"],
     )
-    res_c = engine.promote_session("session_C")
+    res_c = engine.promote_session("session_C", proof=_TEST_POE)
     assert res_c.status == "PROMOTED"
 
     # 3) 세션 B가 세션 A와 다른 키 이름(checkout.retry_policy)을 사용했지만,
@@ -246,7 +248,7 @@ def test_scenario_1_strategy_3c_dynamic_key_broadcast_and_leaf_scope_conflict(
         evidence_ids=["file:src/payment/retry.py#L15-L60"],
         file_scope=["pyproject.toml", "src/payment/retry.py"],
     )
-    res_b = engine.promote_session("session_B")
+    res_b = engine.promote_session("session_B", proof=_TEST_POE)
     assert res_b.status == "CONFLICT_DETECTED"
     assert res_b.conflicts[0].conflict_type == "LEAF_FILE_SCOPE_CONFLICT"
     assert res_b.conflicts[0].overlapping_leaf_files == ["src/payment/retry.py"]
@@ -282,7 +284,7 @@ def test_scenario_2_l1_upsert_and_hard_cap_compaction(tmp_path: Path) -> None:
             evidence_ids=[f"commit:tune_{idx:03d}"],
             pinned=True,
         )
-        res = engine.promote_session("session_upsert")
+        res = engine.promote_session("session_upsert", proof=_TEST_POE)
         assert res.status == "PROMOTED"
 
     snap = engine.init_session("probe_after_upsert")
@@ -303,7 +305,7 @@ def test_scenario_2_l1_upsert_and_hard_cap_compaction(tmp_path: Path) -> None:
             evidence_ids=[f"file:src/sub_{i:03d}/service.py#L1-L20"],
             pinned=(i <= 3),  # 처음 3개는 Pinned 고정
         )
-    bulk_res = engine.promote_session("session_bulk")
+    bulk_res = engine.promote_session("session_bulk", proof=_TEST_POE)
     assert bulk_res.status == "PROMOTED"
     assert bulk_res.domain_demoted_to_cold > 0
 
@@ -362,7 +364,7 @@ def test_scenario_2b_shy_pf_ib_5_variable_lagrangian_eviction(tmp_path: Path) ->
         evidence_ids=["commit:comp002"],
         pinned=False,
     )
-    engine.promote_session("sess_pf_ib")
+    engine.promote_session("sess_pf_ib", proof=_TEST_POE)
 
     conn = sqlite3.connect(str(ws / ".ssot" / "domain_ssot.db"))
     conn.row_factory = sqlite3.Row
@@ -521,7 +523,7 @@ def test_scenario_3_dual_scope_isolation_and_personal_promotion_gate(tmp_path: P
         ),
     )
 
-    res_p1 = engine_proj1.promote_session("sess_proj1_main")
+    res_p1 = engine_proj1.promote_session("sess_proj1_main", proof=_TEST_POE)
     assert res_p1.status == "PROMOTED"
     assert res_p1.domain_upserted == 2
     assert res_p1.personal_promoted == 1  # STAR+L 1건만 즉시 승격
@@ -710,7 +712,7 @@ def test_adversarial_edge_cases_killswitch_resolutions_and_physical_poe(tmp_path
         rationale="test missing file",
         evidence_ids=["file:non_existent_module.py#L1-L10"],
     )
-    missing_res = engine.promote_session("sess_missing_file")
+    missing_res = engine.promote_session("sess_missing_file", proof=_TEST_POE)
     assert missing_res.status == "REJECTED_PROOF_OF_EXECUTION"
 
     # 실제 파일을 생성하면 즉시 승격 통과
@@ -722,7 +724,7 @@ def test_adversarial_edge_cases_killswitch_resolutions_and_physical_poe(tmp_path
         rationale="Verified store implementation",
         evidence_ids=["file:real_store.py#L1"],
     )
-    real_res = engine.promote_session("sess_real_file")
+    real_res = engine.promote_session("sess_real_file", proof=_TEST_POE)
     assert real_res.status == "PROMOTED"
     assert real_res.tx_id is not None
 
@@ -734,7 +736,7 @@ def test_adversarial_edge_cases_killswitch_resolutions_and_physical_poe(tmp_path
         rationale="Brainstorming graph traversal",
         evidence_ids=["file:real_store.py#L1"],
     )
-    conf_b = engine.promote_session("sess_brainstorm")
+    conf_b = engine.promote_session("sess_brainstorm", proof=_TEST_POE)
     assert conf_b.status == "CONFLICT_DETECTED"
     res_opt2 = engine.resolve_conflict(conf_b.conflicts[0].conflict_id, choice=2)
     assert res_opt2.status == "RESOLVED_BRAINSTORM"
@@ -750,7 +752,7 @@ def test_adversarial_edge_cases_killswitch_resolutions_and_physical_poe(tmp_path
         rationale="Zero dependency idea",
         evidence_ids=["file:real_store.py#L1"],
     )
-    conf_c = engine.promote_session("sess_bad_idea")
+    conf_c = engine.promote_session("sess_bad_idea", proof=_TEST_POE)
     assert conf_c.status == "CONFLICT_DETECTED"
     res_opt3 = engine.resolve_conflict(
         conf_c.conflicts[0].conflict_id,
