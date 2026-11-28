@@ -151,18 +151,77 @@ agent-dual-SSOT/
 │   ├── mcp_server.py              # <500 스키마 토큰 경량 MCP 서버 (다중 워크스페이스 동적 라우팅)
 │   ├── cli.py                     # CLI 유틸리티 및 비침투적 Git post-commit 훅 브릿지
 │   └── metrics.py                 # 컨텍스트 토큰 ROI, 충돌 탐지 ROI 및 Strategy 1~3C 시뮬레이터
+├── specs/
+│   └── dual_ssot_invariants.py    # 231줄 불변 헌법 오라클 (INV-1..5, G1 예산/해시 잠금, G2 변이 킬, G3 물리 다이제스트, M1 비공허)
 ├── templates/
 │   ├── AGENTS.md                  # 에이전트 시스템 프롬프트용 3-Step 프로토콜 템플릿
-│   └── post-commit                # 확률적 에이전트 호출 누락을 보완하는 Git post-commit 훅 스크립트
+│   ├── post-commit                # UUID 세션 자동 매칭·tree_sha 영수증·Commit Anchor 지원 Git post-commit 훅 (v2)
+│   └── thin_spec_oracle_template.py # 타 프로젝트(결제·OT·RAG 등) 즉시 복사용 <=250줄 불변 오라클 범용 템플릿
 └── tests/
-    └── test_dual_ssot.py          # MVCC 격리, 라그랑주 강등, 충돌 해결, 롤백 전수 단위 테스트
+    ├── test_dual_ssot.py                  # MVCC 격리, 라그랑주 강등, 충돌 해결, 롤백 기본 스위트 (11 tests)
+    ├── test_adversarial_spec_mutation.py  # 231줄 불변 오라클 기반 BUG-1~5 봉인 + 5/5 변이 킬 검증 (9 tests)
+    └── test_post_commit_enrichment.py     # Case A/B/C 훅 자동 보강 & tree_sha 테스트 영수증 위조 차단 (4 tests)
 ```
 
 ---
 
-## 4. Quick Start — 로컬 설치·실행·테스트 및 MCP 연동
+## 4. 신뢰성 경계 & 231줄 불변 헌법 오라클 실측 증명 (`b3f7504..d7182f5`)
 
-### 4.1 로컬 설치 및 테스트 실행
+### 4.1 확률적 입력(LLM) vs. 결정론적 보강·컴파일·검증 경계
+
+`agent-dual-SSOT`는 LLM의 확률적 언어 능력과 결정론적 파이썬·SQLite 집행 계층 사이의 경계를 명확히 분리하고, 가장 약한 고리인 **구간 1(LLM 호출 누락·부실 입력·가짜 테스트 통과)**을 `record-test` + `post-commit-hook v2`로 결정론적 보강합니다.
+
+```text
+[구간 1: 입력 생성 — 확률적(LLM) + 결정론적 보강(CLI/Git Hook v2)]
+  ├─ LLM: 핵심 결론·이유(Why)를 구조화 필드로 추출해 stage_decision() 호출
+  └─ 결정론적 보강 (cli.py v2):
+      • `dual-ssot record-test -- <cmd>`: 실제 테스트 종료 코드를 `git write-tree` / `HEAD^{tree}` 해시에 결박
+      • `post-commit-hook v2`:
+          - Case A/B: 대기 중인 AI 세션 UUID 자동 매칭 + 누락된 `commit:<sha>`·`leaf_files` 합집합 보강
+          - Case C: LLM이 stage를 완전히 까먹은 경우 `feat|fix|refactor|perf` 커밋만 선별해 단일 고정 키(`git.commit_anchor`, `pinned=False`)에 자동 앵커링 (150-key 킬스위치 및 L1 핵심 규칙 보호)
+          - 가짜 `test_exit_code=0` 하드코딩 완전 제거 (`tree_sha` 불일치/부재 시 `None` → `STAR+L` 자동 차단)
+
+══════════ 여기서부터 LLM 개입 0% · 100% 결정론적 (Python + SQLite) ══════════
+
+[구간 2: MVCC 검문·원자적 저장 (models.py + engine.py)]
+  └─ 단일 `BEGIN IMMEDIATE` · `ATTACH DATABASE personal` 단일 커밋 · 엄격 LIFO 단조 에포크 롤백 · `require_explicit_proof=True`
+
+[구간 3: 기억 컴파일 & 자가 치유 (compiler.py + engine.py)]
+  └─ `SHY×PF-IB` 5변수 L1/L2 압축 · `.tmp -> os.replace` 원자적 파일 교체 · 재기동/`init_session` 드리프트 자동 복구
+
+[구간 4: 231줄 불변 헌법 오라클 (specs/dual_ssot_invariants.py — Build/CI Gate)]
+  └─ G1(<=250줄 & LF SHA-256 잠금) · G2(5/5 모의 결함 킬) · G3(실제 SQLite/파일 해시 결박) · M1(공허한 참 차단)
+```
+
+> **솔직한 잔존 한계**: 커밋 메시지에 이유가 빠져 있으면 `Why`(설계 트레이드오프)와 `Negative Knowledge`(기각된 대안)는 `git diff`에서 자동 복원할 수 없으며, `ACTIVE_CONTEXT.md` 요약 문장은 보조 인덱스로 취급하고 핵심 변경 직전에는 `evidence_ids`(`file:...#L1-L20`) 실코드를 직접 확인하는 규율을 전제로 합니다.
+
+### 4.2 231줄 불변 오라클(`No Moving Goalposts`) 실측 검증 기록 (`b3f7504..d7182f5`)
+
+AI 코딩 시대의 대표적 검증 붕괴인 **`Specification Hacking`**(AI가 코드를 고치는 대신 시험지를 약화시키거나 공허한 참으로 거짓 합격)을 차단하기 위해, **먼저 231줄 헌법 오라클([specs/dual_ssot_invariants.py](./specs/dual_ssot_invariants.py), $L_{\text{spec}} = 231 \le 250$, $\rho_{\text{spec}} = 1.0823 \ge 1.0$)을 SHA-256(`156c7f09c1775767...`)으로 잠근 뒤**, 기존 11개 테스트가 모두 통과하던 현행 `engine.py`에서 **실제 시스템 결함 5개(`BUG-1~5`)를 먼저 적발**하고 오라클을 **단 1바이트도 수정하지 않은 채** 5개 결함을 전수 봉인했습니다.
+
+| 결함 ID | 위반 불변량 | 오라클이 현행 엔진에서 실측 포착한 반례 (`1e75aed`) | 외과적 패치 (`03c7bba`, `36dc5f1`) & 최종 상태 |
+| :---: | :---: | :--- | :--- |
+| **`BUG-1`** | `INV-1` | Step 2(`L769`)와 `BEGIN IMMEDIATE`(`L823`) 사이 TOCTOU 틈새로 기각(`ARCHIVED_NEGATIVE`)된 세션 `S1`이 부활해 `S2`의 확정안을 침묵 덮어쓰기 | Step 1~3 전체를 **단일 `BEGIN IMMEDIATE` 트랜잭션**으로 통합 → **`0 위반`** |
+| **`BUG-2`** | `INV-2` | 중첩 `atomic_tx(conn), atomic_tx(pconn)` 사이 크래시 시 `domain_ssot.db`는 롤백되고 `personal_ssot.db`에만 고아 `tx_id` 잔존 | **SQLite `ATTACH DATABASE personal`** 단일 트랜잭션 + 기동 시 `project_id` 범위 고아 정리(`reconcile_cross_db_orphans`) → **`0 위반`** |
+| **`BUG-3`** | `INV-3` | 비-LIFO `rollback(tx_1)`이 무관한 `tx_2`와 활성 세션 `S3`를 통째로 삭제하고 `base_revision`을 `2 → 0` 역행시킴 | **엄격 LIFO 가드** + 활성 세션 보존 + `base_revision`/`step_clock` **단조 전진** → **`0 위반`** |
+| **`BUG-4`** | `INV-4` | `proof=None` 호출 시 가짜 합격 `PoE` 자동 합성 + `override_proof.file_exists = False` 공유 객체 오염 | **`require_explicit_proof=True` 기본 강제** + `model_copy()` 격리 (`mcp_server`는 `DUAL_SSOT_STRICT_POE=1` 옵트인 호환) → **`0 위반`** |
+| **`BUG-5`** | `INV-5` | DB 커밋 후 마크다운 저장 전 크래시 시 DB(`v1`)와 `ACTIVE_CONTEXT.md`(`v0`) 영구 괴리 | 커밋 트랜잭션 내 L1 컴팩션 + `.tmp -> os.replace` 원자적 쓰기 + 재기동/`init_session` 자동 치유 → **`0 위반`** |
+
+* **최종 실측 수치 (`d7182f5`)**:
+  * **전체 테스트 스위트**: **`24 / 24 PASS`** (`test_dual_ssot.py` 11/11 + `test_adversarial_spec_mutation.py` 9/9 + `test_post_commit_enrichment.py` 4/4)
+  * **`G1` 오라클 무수정 잠금**: `L_spec = 231/250`, $\rho_{\text{spec}} = 1.0823$, `lf_sha256 = 156c7f09c1775767` (**0 bytes modified across all fix commits**)
+  * **`G2` Mutation Kill Score**: **`5 / 5 (100.0%)`** (`MUT-1~5` 전원 킬, 허위 `WeakSpec` 자동 거부)
+  * **`M1` 비공허 E2E 검증**: `INV-1~5` 전건 도달 확인(`vacuous_invariants == ()`) + `0 위반`
+
+### 4.3 타 프로젝트 재사용 패턴 ('85% 범용 본체 + 15% 도메인 카트리지')
+
+새 고신뢰성 프로젝트(결제 원장, 공장 OT/PLC 제어, 오프라인 로컬 RAG 등)에서는 `Dual-SSOT` 기억 엔진을 그대로 재사용하고, [templates/thin_spec_oracle_template.py](./templates/thin_spec_oracle_template.py)를 복사해 **그 도메인 전용 3~5개 불변량(`<= 250줄`)만 채워 넣으면** `G1·G2·G3·M1` 방어 체계를 즉시 이식할 수 있습니다.
+
+---
+
+## 5. Quick Start — 로컬 설치·실행·테스트 및 MCP 연동
+
+### 5.1 로컬 설치 및 전체 검증 스위트 실행 (`24/24 PASS`)
 
 ```bash
 git clone https://github.com/tejo1990/agent-dual-SSOT.git
@@ -177,30 +236,38 @@ python -m venv .venv
 
 pip install -e ".[dev]"
 
-# 전체 단위 테스트 스위트 실행
-pytest
+# 전체 테스트 스위트 실행 (pytest 또는 순수 python 단독 실행 모두 지원)
+python tests/test_dual_ssot.py
+python tests/test_adversarial_spec_mutation.py
+python tests/test_post_commit_enrichment.py
+python templates/thin_spec_oracle_template.py
 ```
 
-### 4.2 CLI 및 Git Hook 브릿지 즉시 실행
+### 5.2 CLI, `tree_sha` 테스트 영수증 및 Git Hook 브릿지
 
 ```bash
 # 1. 현재 워크스페이스의 Base SSOT 리비전 및 활성 규칙/기각 가설 수 조회
 dual-ssot --workspace . status
 
-# 2. 글로벌 Personal SSOT (STAR+L 포트폴리오 & 검증된 코딩 습관) 마크다운 팩 내보내기
+# 2. 테스트 실행 후 Git tree_sha 결박 영수증(.ssot/last_test_receipt.json) 기록
+git add -A
+dual-ssot --workspace . record-test -- python tests/test_dual_ssot.py
+git commit -m "feat(core): add deterministic verification gate"
+
+# 3. 글로벌 Personal SSOT (STAR+L 포트폴리오 & 검증된 코딩 습관) 마크다운 팩 내보내기
 dual-ssot --workspace . export-personal
 
-# 3. 특정 트랜잭션 원자적 롤백
+# 4. 특정 트랜잭션 원자적 LIFO 롤백
 dual-ssot --workspace . rollback --tx-id tx_example123
 
-# 4. (선택) Git post-commit 자동 승격 훅 설치
+# 5. (선택) Git post-commit v2 자동 보강·승격 훅 설치
 cp templates/post-commit .git/hooks/post-commit
 chmod +x .git/hooks/post-commit
 ```
 
-### 4.3 MCP 서버 등록 (`Claude Code` / `Cursor` / `Google Antigravity`)
+### 5.3 MCP 서버 등록 (`Claude Code` / `Cursor` / `Google Antigravity`)
 
-`mcp_config.json` 또는 `.cursor/mcp.json`에 아래와 같이 등록하면 단일 MCP 프로세스로 여러 워크스페이스(`workspace_path` 인자 자동 라우팅)를 동시에 관리할 수 있습니다.
+`mcp_config.json` 또는 `.cursor/mcp.json`에 아래와 같이 등록하면 단일 MCP 프로세스로 여러 워크스페이스(`workspace_path` 인자 자동 라우팅)를 동시에 관리할 수 있습니다. *(엄격한 `proof` 강제가 필요하면 `"DUAL_SSOT_STRICT_POE": "1"` 환경변수를 추가하세요.)*
 
 ```json
 {
@@ -215,19 +282,19 @@ chmod +x .git/hooks/post-commit
 }
 ```
 
-### 4.4 제공 MCP Tool 인터페이스 (`<500 Schema Tokens`)
+### 5.4 제공 MCP Tool 인터페이스 (`<500 Schema Tokens`)
 
-1. `init_session(session_id, workspace_path?)`: MVCC 읽기 스냅샷 초기화 및 L1 컨텍스트·정준 키 목록 반환
+1. `init_session(session_id, workspace_path?)`: MVCC 읽기 스냅샷 초기화, 드리프트 자가 치유 및 L1 컨텍스트·정준 키 목록 반환
 2. `stage_decision(...)`: Tier 2 샌드박스에 근거 기반 의사결정 스테이징 및 신규 키 자동 브로드캐스트
 3. `record_rejected_hypothesis(...)`: 기각된 가설(`Negative Knowledge`) 및 사유를 L2 원장에 영구 기록
-4. `promote_session(session_id, proof?, allow_overwrite?, workspace_path?)`: 충돌·실행 증명 게이트 통과 후 승격 및 2줄 영수증 반환
+4. `promote_session(session_id, proof?, allow_overwrite?, workspace_path?)`: 단일 `BEGIN IMMEDIATE` · `ATTACH` 커밋 + 충돌/PoE 게이트 통과 후 2줄 영수증 반환
 5. `resolve_conflict(conflict_id, choice, rejection_reason?, workspace_path?)`: 3-Way 충돌 해결(`1=Pivot`, `2=Brainstorm`, `3=Archive Negative`)
 6. `query_cold_ledger(topic_key?, search_query?, workspace_path?)`: L2 강등 규칙·과거 ADR 이력·기각 가설 검색
 7. `export_personal_pack(output_dir?)`: 글로벌 Personal SSOT 마크다운/JSON 컴파일 내보내기
-8. `rollback_transaction(tx_id, workspace_path?)` *(별칭: `rollback`)*: `tx_id` 시점 이전으로 Domain·Personal 상태 원자적 복원
+8. `rollback_transaction(tx_id, workspace_path?)` *(별칭: `rollback`)*: 엄격 LIFO · 단조 에포크 보장으로 Domain·Personal 상태 원자적 복원
 
 ---
 
-## 5. 라이선스 (License)
+## 6. 라이선스 (License)
 
 MIT License
