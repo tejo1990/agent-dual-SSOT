@@ -688,7 +688,11 @@ class DualSSOTEngine:
                             )
                     if scope_target in ("personal_starl", "dual") and row["starl_json"]:
                         starl_obj = STARLPayload.model_validate_json(row["starl_json"])
-                        eff_proof = override_proof or row_proof if row["proof_json"] else starl_obj.proof
+                        eff_proof = (
+                            row_proof
+                            if override_proof is not None or row["proof_json"]
+                            else starl_obj.proof
+                        )
                         if not eff_proof.is_valid_for_personal_episodic():
                             rejection_reasons.append(
                                 f"STAR+L '{starl_obj.title}' rejected by Personal SSOT Gate: "

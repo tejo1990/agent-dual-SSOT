@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
-# Non-intrusive Git post-commit hook to overcome the Probabilistic Caller Paradox.
-# Installs into .git/hooks/post-commit to ensure SSOT promotion even in long 20+ turn sessions.
+# Non-intrusive Git post-commit hook (v2) to overcome the Probabilistic Caller Paradox.
+# Auto-detects pending AI session UUIDs, enriches commit/leaf_files, verifies tree_sha test
+# receipts (zero fake test_exit_code=0), or records bounded Commit Anchors without key explosion.
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 FALLBACK_BIN="c:/Project/antigravity/agent-dual-SSOT/.venv/Scripts/dual-ssot.exe"
