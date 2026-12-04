@@ -1708,3 +1708,144 @@ class DualSSOTEngine:
     def rollback(self, tx_id: str) -> Dict[str, Any]:
         """Alias for `rollback_transaction(tx_id)`."""
         return self.rollback_transaction(tx_id)
+
+    # ========================================================================
+    # 9. graduate_canonical_keys (Strategy 3C INV-4 Maintenance — Dry-Run Default)
+    # ========================================================================
+
+    def graduate_canonical_keys(
+        self,
+        dry_run: bool = True,
+        include_negative_knowledge: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Safely graduates already-promoted `auto_broadcast` keys (present in `base_decisions`,
+        and optionally `negative_knowledge`) to `origin = 'manual'` while retaining unpromoted
+        staged/conflict-only keys as `auto_broadcast` and verifying Strategy 3C INV-4
+        (`auto_broadcast <= max_auto_keys`). Defaults to `dry_run=True` (zero DB mutation).
+        """
+        predicate_sql = (
+            """
+            origin = 'auto_broadcast'
+            AND (
+                topic_key IN (SELECT topic_key FROM base_decisions)
+                OR topic_key IN (SELECT topic_key FROM negative_knowledge)
+            )
+            """
+            if include_negative_knowledge
+            else """
+            origin = 'auto_broadcast'
+            AND topic_key IN (SELECT topic_key FROM base_decisions)
+            """
+        )
+
+        conn = self._domain_conn()
+        try:
+            if dry_run:
+                before_counts = {
+                    str(r["origin"]): int(r["cnt"])
+                    for r in conn.execute(
+                        "SELECT origin, COUNT(*) AS cnt FROM canonical_keys GROUP BY origin"
+                    ).fetchall()
+                }
+                all_auto = [
+                    str(r["topic_key"])
+                    for r in conn.execute(
+                        "SELECT topic_key FROM canonical_keys WHERE origin = 'auto_broadcast' ORDER BY topic_key ASC"
+                    ).fetchall()
+                ]
+                candidates = [
+                    str(r["topic_key"])
+                    for r in conn.execute(
+                        f"SELECT topic_key FROM canonical_keys WHERE {predicate_sql} ORDER BY topic_key ASC"
+                    ).fetchall()
+                ]
+                cand_set = set(candidates)
+                retained = [k for k in all_auto if k not in cand_set]
+                auto_before = len(all_auto)
+                auto_after = len(retained)
+                projected_after = dict(before_counts)
+                if candidates:
+                    projected_after["auto_broadcast"] = auto_after
+                    projected_after["manual"] = projected_after.get("manual", 0) + len(candidates)
+                    if projected_after["auto_broadcast"] == 0:
+                        projected_after.pop("auto_broadcast", None)
+                ic = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
+                fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
+                return {
+                    "mode": "DRY_RUN",
+                    "dry_run": True,
+                    "include_negative_knowledge": include_negative_knowledge,
+                    "max_auto_keys": self.max_auto_keys,
+                    "auto_count_before": auto_before,
+                    "auto_count_after": auto_after,
+                    "headroom_after": self.max_auto_keys - auto_after,
+                    "inv4_before_ok": auto_before <= self.max_auto_keys,
+                    "inv4_after_ok": auto_after <= self.max_auto_keys,
+                    "candidate_count": len(candidates),
+                    "graduated_count": 0,
+                    "candidate_keys": candidates,
+                    "graduated_keys": [],
+                    "retained_auto_keys": retained,
+                    "origin_counts_before": before_counts,
+                    "origin_counts_after": projected_after,
+                    "integrity_ok": ic == "ok",
+                    "foreign_key_violations": len(fk_rows),
+                }
+
+            with atomic_tx(conn):
+                before_counts = {
+                    str(r["origin"]): int(r["cnt"])
+                    for r in conn.execute(
+                        "SELECT origin, COUNT(*) AS cnt FROM canonical_keys GROUP BY origin"
+                    ).fetchall()
+                }
+                auto_before = before_counts.get("auto_broadcast", 0)
+                candidates = [
+                    str(r["topic_key"])
+                    for r in conn.execute(
+                        f"SELECT topic_key FROM canonical_keys WHERE {predicate_sql} ORDER BY topic_key ASC"
+                    ).fetchall()
+                ]
+                cur = conn.execute(
+                    f"UPDATE canonical_keys SET origin = 'manual' WHERE {predicate_sql}"
+                )
+                updated_cnt = int(cur.rowcount or 0)
+                after_counts = {
+                    str(r["origin"]): int(r["cnt"])
+                    for r in conn.execute(
+                        "SELECT origin, COUNT(*) AS cnt FROM canonical_keys GROUP BY origin"
+                    ).fetchall()
+                }
+                retained = [
+                    str(r["topic_key"])
+                    for r in conn.execute(
+                        "SELECT topic_key FROM canonical_keys WHERE origin = 'auto_broadcast' ORDER BY topic_key ASC"
+                    ).fetchall()
+                ]
+                fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
+
+            ic = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
+            auto_after = len(retained)
+            return {
+                "mode": "APPLIED" if updated_cnt > 0 else "NOOP_ALREADY_CLEAN",
+                "dry_run": False,
+                "include_negative_knowledge": include_negative_knowledge,
+                "max_auto_keys": self.max_auto_keys,
+                "auto_count_before": auto_before,
+                "auto_count_after": auto_after,
+                "headroom_after": self.max_auto_keys - auto_after,
+                "inv4_before_ok": auto_before <= self.max_auto_keys,
+                "inv4_after_ok": auto_after <= self.max_auto_keys,
+                "candidate_count": len(candidates),
+                "graduated_count": updated_cnt,
+                "candidate_keys": candidates,
+                "graduated_keys": candidates if updated_cnt > 0 else [],
+                "retained_auto_keys": retained,
+                "origin_counts_before": before_counts,
+                "origin_counts_after": after_counts,
+                "integrity_ok": ic == "ok",
+                "foreign_key_violations": len(fk_rows),
+            }
+        finally:
+            conn.close()

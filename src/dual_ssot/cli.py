@@ -368,6 +368,27 @@ def run_cli(argv: List[str] | None = None) -> int:
     rb_p = sub.add_parser("rollback", help="Atomically roll back a transaction")
     rb_p.add_argument("--tx-id", required=True)
 
+    grad_p = sub.add_parser(
+        "graduate-keys",
+        help="Graduate promoted auto_broadcast canonical_keys to origin='manual' (dry-run by default) with INV-4 verification",
+    )
+    grad_p.add_argument(
+        "--apply",
+        action="store_true",
+        help="Persist graduation to domain_ssot.db (defaults to dry-run preview when omitted)",
+    )
+    grad_p.add_argument(
+        "--exclude-negative-knowledge",
+        action="store_true",
+        help="Only graduate keys present in base_decisions (exclude negative_knowledge-only keys)",
+    )
+    grad_p.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit full structured JSON report",
+    )
+
     args = parser.parse_args(argv)
     ws = Path(args.workspace).resolve()
 
@@ -419,6 +440,30 @@ def run_cli(argv: List[str] | None = None) -> int:
         res = engine.rollback_transaction(args.tx_id)
         print(f"Rolled back tx_id={res['tx_id']} -> Base Revision v{res['base_revision_restored']}")
         return 0
+
+    if args.command == "graduate-keys":
+        res = engine.graduate_canonical_keys(
+            dry_run=not bool(args.apply),
+            include_negative_knowledge=not bool(args.exclude_negative_knowledge),
+        )
+        if args.as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            inv4_label = "PASS" if res["inv4_after_ok"] else "FAIL"
+            action_summary = (
+                f"candidates={res['candidate_count']} (dry-run; pass --apply to persist)"
+                if res["dry_run"]
+                else f"graduated={res['graduated_count']}"
+            )
+            print(
+                f"[SSOT Graduate-Keys: {res['mode']}] "
+                f"auto_broadcast: {res['auto_count_before']} -> {res['auto_count_after']}/{res['max_auto_keys']} "
+                f"(headroom={res['headroom_after']}, INV-4={inv4_label}) | "
+                f"{action_summary} | retained_unpromoted={len(res['retained_auto_keys'])} | "
+                f"integrity={'ok' if res['integrity_ok'] else 'FAILED'} fk_err={res['foreign_key_violations']}"
+            )
+        ok = bool(res["inv4_after_ok"] and res["integrity_ok"] and res["foreign_key_violations"] == 0)
+        return 0 if ok else 2
 
     return 1
 
