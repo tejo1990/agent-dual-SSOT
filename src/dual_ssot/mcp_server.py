@@ -10,9 +10,35 @@ try:
     from mcp.server.mcpserver import MCPServer as _MCPServerClass
 except ImportError:  # pragma: no cover - fallback for mcp 1.x
     from mcp.server.fastmcp import FastMCP as _MCPServerClass  # type: ignore[no-redef]
+from mcp.types import ToolAnnotations
 
 from dual_ssot.engine import DualSSOTEngine
 from dual_ssot.models import estimate_token_count
+
+_READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+_ADDITIVE_WRITE_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=False,
+)
+_IDEMPOTENT_WRITE_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+_DESTRUCTIVE_WRITE_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=False,
+    openWorldHint=False,
+)
 
 
 def create_mcp_server(
@@ -68,7 +94,7 @@ def create_mcp_server(
 
     mcp = _MCPServerClass("dual-ssot")
 
-    @mcp.tool()
+    @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
     def init_session(
         session_id: str,
         workspace_path: Optional[str] = None,
@@ -77,7 +103,7 @@ def create_mcp_server(
         eng = _get_engine(session_id=session_id, ws_override=workspace_path)
         return eng.init_session(session_id=session_id)
 
-    @mcp.tool()
+    @mcp.tool(annotations=_ADDITIVE_WRITE_ANNOTATIONS)
     def stage_decision(
         session_id: str,
         topic_key: str,
@@ -108,7 +134,7 @@ def create_mcp_server(
             habit_payload=habit_payload,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=_ADDITIVE_WRITE_ANNOTATIONS)
     def record_rejected_hypothesis(
         session_id: str,
         topic_key: str,
@@ -131,7 +157,7 @@ def create_mcp_server(
             stage_only=stage_only,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=_DESTRUCTIVE_WRITE_ANNOTATIONS)
     def promote_session(
         session_id: str,
         proof: Optional[Dict[str, Any]] = None,
@@ -146,7 +172,7 @@ def create_mcp_server(
             allow_overwrite=allow_overwrite,
         ).model_dump()
 
-    @mcp.tool()
+    @mcp.tool(annotations=_DESTRUCTIVE_WRITE_ANNOTATIONS)
     def resolve_conflict(
         conflict_id: str,
         choice: int | str,
@@ -170,7 +196,7 @@ def create_mcp_server(
             rejection_reason=rejection_reason,
         ).model_dump()
 
-    @mcp.tool()
+    @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
     def query_cold_ledger(
         topic_key: Optional[str] = None,
         search_query: Optional[str] = None,
@@ -180,12 +206,12 @@ def create_mcp_server(
         eng = _get_engine(ws_override=workspace_path)
         return eng.query_cold_ledger(topic_key=topic_key, search_query=search_query)
 
-    @mcp.tool()
+    @mcp.tool(annotations=_IDEMPOTENT_WRITE_ANNOTATIONS)
     def export_personal_pack(output_dir: Optional[str] = None) -> Dict[str, Any]:
         """Export Global Personal SSOT (STAR+L portfolio & cross-project habits)."""
         return default_engine.export_personal_pack(output_dir=output_dir)
 
-    @mcp.tool()
+    @mcp.tool(annotations=_DESTRUCTIVE_WRITE_ANNOTATIONS)
     def rollback_transaction(
         tx_id: str,
         workspace_path: Optional[str] = None,
@@ -199,7 +225,7 @@ def create_mcp_server(
                 continue
         return eng.rollback_transaction(tx_id=tx_id)
 
-    @mcp.tool()
+    @mcp.tool(annotations=_DESTRUCTIVE_WRITE_ANNOTATIONS)
     def rollback(
         tx_id: str,
         workspace_path: Optional[str] = None,

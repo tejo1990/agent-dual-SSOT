@@ -855,6 +855,70 @@ def test_mcp_multi_workspace_dynamic_routing(tmp_path: Path) -> None:
     assert "DuckDB OLAP" not in (ws_a / ".ssot" / "ACTIVE_CONTEXT.md").read_text(encoding="utf-8")
 
 
+def test_mcp_tool_annotations(tmp_path: Path) -> None:
+    """MCP ToolAnnotations가 읽기 전용/쓰기/파괴적 도구별로 정확히 직렬화되는지 검증."""
+    import asyncio
+    from dual_ssot.mcp_server import create_mcp_server
+
+    mcp, _ = create_mcp_server(
+        workspace_path=tmp_path / "annot_proj",
+        personal_dir=tmp_path / "annot_personal",
+    )
+    listed = asyncio.run(mcp.list_tools())
+    by_name = {
+        t.name: t.model_dump(by_alias=True, exclude_none=True).get("annotations")
+        for t in listed
+    }
+
+    expected_read_only = {"init_session", "query_cold_ledger"}
+    expected_additive = {"stage_decision", "record_rejected_hypothesis"}
+    expected_idempotent_write = {"export_personal_pack"}
+    expected_destructive = {
+        "promote_session",
+        "resolve_conflict",
+        "rollback_transaction",
+        "rollback",
+    }
+    assert set(by_name.keys()) == (
+        expected_read_only
+        | expected_additive
+        | expected_idempotent_write
+        | expected_destructive
+    )
+
+    for name in expected_read_only:
+        assert by_name[name] == {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }, f"Unexpected annotations for read-only tool {name}: {by_name[name]}"
+
+    for name in expected_additive:
+        assert by_name[name] == {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        }, f"Unexpected annotations for additive tool {name}: {by_name[name]}"
+
+    for name in expected_idempotent_write:
+        assert by_name[name] == {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }, f"Unexpected annotations for idempotent write tool {name}: {by_name[name]}"
+
+    for name in expected_destructive:
+        assert by_name[name] == {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        }, f"Unexpected annotations for destructive tool {name}: {by_name[name]}"
+
+
 if __name__ == "__main__":
     current_mod = sys.modules[__name__]
     test_funcs = [
